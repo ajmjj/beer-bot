@@ -13,6 +13,16 @@ export function guardDecision(beerNumber, maxKnown, pendingHigh, maxSkip) {
   return "hold";
 }
 
+// Bulk catch-up version of the guard: a number beyond the recorded max that has no other
+// beer within maxSkip of it is a typo (e.g. 99999), not part of the chain.
+export function isIsolatedJump(beerNumber, maxKnown, allNumbers, maxSkip) {
+  if (beerNumber <= maxKnown + maxSkip) return false;
+  for (let d = 1; d <= maxSkip; d++) {
+    if (allNumbers.has(beerNumber - d) || allNumbers.has(beerNumber + d)) return false;
+  }
+  return true;
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const assert = (c, m) => { if (!c) { console.error("FAIL:", m); process.exit(1); } };
   assert(guardDecision(883, 880, null, 5) === "pass", "in range should pass");
@@ -22,5 +32,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   assert(guardDecision(2000, 880, { beer_number: 999 }, 5) === "hold", "far-from-held should re-hold");
   // confirm is order-independent: held could be higher than the new one
   assert(guardDecision(996, 880, { beer_number: 1000 }, 5) === "confirm", "held-higher nearby should confirm");
+  assert(isIsolatedJump(99999, 880, new Set([880, 99999]), 5), "lone far number is isolated");
+  assert(!isIsolatedJump(950, 880, new Set([880, 949, 950]), 5), "neighboured number is not");
+  assert(!isIsolatedJump(884, 880, new Set([880, 884]), 5), "near max is not");
   console.log("guard self-check passed");
 }

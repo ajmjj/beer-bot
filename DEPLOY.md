@@ -33,3 +33,24 @@ journalctl -u beer-bot -f            # expect: "egress: <ip>" then "connected"
   looked like a key problem. Use the `deploy` user + `sudo`.
 - **Config lives in `.env`** on the VPS (not in git). No env changes are needed
   for a normal code update.
+
+## Recovering from a long outage
+
+Catch up **before** restarting the bot, so the backfill runs with nothing else
+writing and passes its typo check first.
+
+```bash
+sudo systemctl stop beer-bot
+node scripts/sync-gaps.js --since=2026-11-30 --dry-run   # a date just before the outage
+node scripts/sync-gaps.js --since=2026-11-30             # same, but writes
+sudo systemctl start beer-bot
+npm run gaps                                             # what is still missing
+```
+
+- The first run prints a QR code: this links a second device, separate from the bot's.
+- Without `--since`, only gaps from the last 5 days are chased.
+- `[held]` lines are likely typos. Add a real one with `scripts/insert-beer.js`.
+- If it warns that it did not reach the date, WhatsApp did not supply enough
+  history. Export the chat (without media) to `chat_exports/_chat.txt`, then
+  `npm run backfill`.
+- If the bot itself was logged out, re-pair it (see README, "Remote re-pair").
