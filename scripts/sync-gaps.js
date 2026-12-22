@@ -12,6 +12,7 @@
 // Every crawl is saved; --cached reuses it without contacting WhatsApp, so you can write exactly
 // what a --dry-run showed. The full list goes to sync-report.txt, only a summary to the console.
 // Usage: node scripts/sync-gaps.js [--since=YYYY-MM-DD] [--dry-run] [--cached] [--fix]
+//        [--reassign=FROM-TO:FROM-TO]  numbers the group counted twice : numbers it then skipped
 import "dotenv/config";
 import makeWASocket, { useMultiFileAuthState, fetchLatestBaileysVersion, proto, DisconnectReason } from "@whiskeysockets/baileys";
 import qrcode from "qrcode-terminal";
@@ -20,7 +21,7 @@ import { parseBeer, maskPhone } from "../src/parser.js";
 import { insertBeers, correctBeerMember } from "../src/store.js";
 import { readFileSync, writeFileSync } from "node:fs";
 import { isIsolatedJump } from "../src/guard.js";
-import { resolveChain } from "../src/chain.js";
+import { resolveChain, reassignRepeats } from "../src/chain.js";
 import { acquireSessionLock } from "../src/session-lock.js";
 import { createClient } from "@supabase/supabase-js";
 
@@ -32,6 +33,9 @@ const CACHED = process.argv.includes("--cached"); // reuse the last crawl, no Wh
 const sinceArg = process.argv.find((a) => a.startsWith("--since"));
 const SINCE = sinceArg ? new Date(sinceArg.split("=")[1] ?? "").getTime() : null;
 if (Number.isNaN(SINCE) || SINCE > Date.now()) { console.error("--since needs a past date, e.g. --since=2026-11-30"); process.exit(1); }
+const reassignArg = process.argv.find((a) => a.startsWith("--reassign"));
+const REASSIGN = reassignArg?.match(/^--reassign=(\d+)-(\d+):(\d+)-(\d+)$/)?.slice(1).map(Number);
+if (reassignArg && !(REASSIGN && REASSIGN[0] <= REASSIGN[1] && REASSIGN[2] <= REASSIGN[3])) { console.error("--reassign needs e.g. --reassign=338-438:447-546"); process.exit(1); }
 const MAX_SKIP = 5; // same tolerance as the live bot's guard
 
 const MESSAGE_EDIT = proto.Message.ProtocolMessage.Type.MESSAGE_EDIT;
@@ -78,6 +82,9 @@ const PAGE_SIZE = 50;                          // WhatsApp caps fetchMessageHist
 const MAX_PAGES = SINCE ? 5000 : 500;                         // ponytail: backstop only (~25k msgs/run); cutoff + end-of-history are the real stops, export+backfill handles gaps older than LOOKBACK
 const RUN_TIMEOUT_MS = (SINCE ? 60 : 10) * 60_000; // hard backstop; a long outage takes many pages
 const ANCHOR_WAIT_MS = SINCE ? 5 * 60_000 : 60_000; // how long to wait for the first group message
+const HOLE_MS = 3 * 60 * 60_000;     // a silence this long might be history we were not sent → ask for it
+const FRESH_MS = 30 * 60_000;        // need a message this recent to know the newest end is covered
+const SETTLE_MS = 15_000;            // history arrives in chunks; wait for a pause before looking for holes
 const recentFloor = Date.now() - LOOKBACK;
 let cutoff = maxTs - 5 * 60_000; // default: just the live tip
 for (let i = 1; i < existing.length; i++) {
@@ -97,8 +104,13 @@ let frontierBeer = Infinity; // lowest beer number scanned so far (crawl goes ba
 let oldestKey = null, oldestTs = Infinity;
 let newestTs = 0;
 let sawGroupMsg = false;
-let pageSignal = null; // resolves the in-flight page wait when a batch arrives
+let pageSignal = null; // resolves the in-flight page wait when a history batch arrives
+let lastBatchAt = 0;
+const timeline = new Map(); // message id -> { key, ts } for real group messages, to find holes and anchor pages
+const checkedHoles = new Set(); // upper message ids whose preceding silence is confirmed genuine
+const openHoles = new Map();    // upper message id -> description, when WhatsApp never answered
 let done = false;
+const warnings = []; // why this crawl may be incomplete
 
 // Collect only — the crawl sees the same number from newest to oldest and can see duplicate
 // posters; we decide the authoritative (earliest) sender once, in reconcile(), after the crawl.
@@ -108,6 +120,7 @@ function ingest(msg) {
   const msgTs = Number(msg.messageTimestamp) * 1000;
   if (msgTs < oldestTs) { oldestTs = msgTs; oldestKey = msg.key; }
   if (msgTs > newestTs) { newestTs = msgTs; }
+  if (msg.message && !msg.message.protocolMessage && !msg.message.reactionMessage) timeline.set(msg.key.id, { key: msg.key, ts: msgTs });
 
   // Edits carry the new content in a protocol message; re-parse it.
   const proto_msg = msg.message?.protocolMessage;
@@ -141,7 +154,16 @@ function printRuns(label, posts) {
 async function reconcile() {
   const maxKnown = existing.at(-1)?.beer_number ?? 0;
   const posts = [...crawlByNum].flatMap(([n, list]) => list.map((e) => ({ ...e, n })));
-  const { chosen, off, reused } = resolveChain(posts);
+  const chain = resolveChain(posts);
+  const { chosen, off } = chain;
+  let { reused } = chain;
+  if (REASSIGN) {
+    const m = reassignRepeats(chain, REASSIGN.slice(0, 2), REASSIGN.slice(2), (n) => known.has(n));
+    reused = m.reused;
+    console.log(`[reassign] ${m.repeats} repeated beers, ${m.slots} free skipped numbers → ${m.moved.length} moved`);
+    for (const p of m.moved) console.log(`[reassign] #${p.postedAs} → #${p.n} by ${p.member} @ ${p.ts.toLocaleString()}`);
+    if (m.repeats !== m.slots) console.log("[reassign] NOTE: the counts differ — check the list before writing.");
+  }
   const inWindow = (p) => !SINCE || p.ts.getTime() >= SINCE; // --since also limits what gets inserted
   const allNums = new Set([...known, ...chosen.keys()]);
   const report = [];
@@ -153,7 +175,7 @@ async function reconcile() {
     if (!known.has(beerNum)) {
       if (!inWindow(first)) continue;
       if (isIsolatedJump(beerNum, maxKnown, allNums, MAX_SKIP)) { heldPosts.push(first); continue; }
-      const line = `#${beerNum} by ${first.member} @ ${first.ts.toLocaleString()}`;
+      const line = `#${beerNum} by ${first.member} @ ${first.ts.toLocaleString()}${first.postedAs ? ` (posted as #${first.postedAs})` : ""}`;
       if (DRY) {
         inserted++;
         report.push(`would insert ${line}`);
@@ -191,8 +213,10 @@ async function reconcile() {
   printRuns("reused", reusedPosts);
 }
 
-function ingestBatch(messages) {
+function ingestBatch(messages, isHistory) {
   for (const msg of messages) ingest(msg);
+  if (!isHistory) return;
+  lastBatchAt = Date.now();
   if (pageSignal) { const r = pageSignal; pageSignal = null; r(); }
 }
 
@@ -207,6 +231,7 @@ if (CACHED) {
     if (p.n < frontierBeer) frontierBeer = p.n;
   }
   oldestTs = saved.oldestTs;
+  warnings.push(...(saved.warnings ?? []));
   sawGroupMsg = true;
   await finish(`Using crawl saved ${new Date(saved.savedAt).toLocaleString()}.`);
 }
@@ -224,8 +249,8 @@ function connect() {
   // messaging-history.set; may take a minute on the first run.
   sock = makeWASocket({ version, auth: state, logger, syncFullHistory: true, getMessage: async () => undefined });
   sock.ev.on("creds.update", saveCreds);
-  sock.ev.on("messaging-history.set", ({ messages }) => ingestBatch(messages));
-  sock.ev.on("messages.upsert", ({ messages }) => ingestBatch(messages)); // offline-queued / live
+  sock.ev.on("messaging-history.set", ({ messages }) => ingestBatch(messages, true));
+  sock.ev.on("messages.upsert", ({ messages }) => ingestBatch(messages, false)); // offline-queued / live
   sock.ev.on("connection.update", ({ connection, lastDisconnect, qr }) => {
     if (qr) {
       console.log("Scan in WhatsApp → Linked Devices to link the sync device (one-time):");
@@ -249,17 +274,22 @@ function connect() {
 async function finish(reason) {
   if (done) return;
   done = true;
+  if (!CACHED) {
+    if (oldestTs > cutoff) warnings.push(`did not reach ${new Date(cutoff).toLocaleString()} — older beers may be missing.`);
+    if (Date.now() - newestTs > FRESH_MS) warnings.push(`newest message received is from ${newestTs ? new Date(newestTs).toLocaleString() : "never"} — later beers are missing.`);
+    if (nextHole() && !openHoles.size) warnings.push("stopped before every stretch was checked.");
+    for (const h of openHoles.values()) warnings.push(`WhatsApp sent nothing for ${h}.`);
+  }
   if (!CACHED && crawlByNum.size) {
-    writeFileSync(CACHE_FILE, JSON.stringify({ savedAt: Date.now(), oldestTs, posts: [...crawlByNum].flatMap(([n, list]) => list.map((e) => ({ ...e, n }))) }));
+    writeFileSync(CACHE_FILE, JSON.stringify({ savedAt: Date.now(), oldestTs, warnings, posts: [...crawlByNum].flatMap(([n, list]) => list.map((e) => ({ ...e, n }))) }));
   }
   console.log(`\n${reason} Reconciling ${crawlByNum.size} collected beers…`);
   await reconcile();
   const senders = FIX && !DRY ? `Fixed ${fixes} senders.` : `${mismatches} sender mismatch${mismatches === 1 ? "" : "es"}${mismatches ? " (re-run with --fix to apply)" : ""}.`;
   console.log(`${reason} ${DRY ? "Would insert" : "Inserted"} ${inserted}, held ${held}. ${senders} Covered down to ${oldestTs === Infinity ? "nothing" : new Date(oldestTs).toLocaleString()}${frontierBeer === Infinity ? "" : ` (beer #${frontierBeer})`}.`);
   console.log(`Full list: ${REPORT_FILE}`);
-  if (oldestTs > cutoff) {
-    console.log(`WARNING: did not reach ${new Date(cutoff).toLocaleString()} — older beers may still be missing. Re-run with --since, or use a chat export.`);
-  }
+  for (const w of warnings) console.log(`WARNING: ${w}`);
+  if (!warnings.length) console.log("Complete: no missing stretches found.");
   if (!sawGroupMsg) {
     console.log("WhatsApp delivered no messages for this group — can't seed the crawl.");
     console.log("Fallback: export the chat (Settings → Export Chat, without media) into chat_exports/ and run `npm run backfill`.");
@@ -267,37 +297,57 @@ async function finish(reason) {
   process.exit(0);
 }
 
-async function pageBack() {
-  // Fresh device: full history streams in via messaging-history.set and can lag the 8s seed wait.
-  // Wait up to 60s (5 min with --since: slow links lag more) for the first group message to anchor the crawl before declaring "No anchor".
-  for (let waited = 0; !oldestKey && waited < ANCHOR_WAIT_MS; waited += 2_000) {
-    if (waited && waited % 30_000 === 0) console.log(`[sync] no group messages yet (${waited / 1000}s) — keep WhatsApp open on your phone. Any new message in the group will also start the crawl.`);
-    await new Promise((r) => setTimeout(r, 2_000));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Newest stretch after `cutoff` where consecutive messages are far apart, or null when covered.
+// History arrives in chunks in any order, so reaching an old date does not mean all is there.
+function nextHole() {
+  const msgs = [...timeline.values()].sort((a, b) => b.ts - a.ts);
+  for (let i = 0; i < msgs.length && msgs[i].ts > cutoff; i++) {
+    const below = msgs[i + 1];
+    if ((!below || msgs[i].ts - below.ts > HOLE_MS) && !checkedHoles.has(msgs[i].key.id)) return { upper: msgs[i], below };
   }
-  let stalls = 0;
+  return null;
+}
+
+async function pageBack() {
+  // Paging only goes backward, so we need a current message to start from.
+  for (let waited = 0; Date.now() - newestTs > FRESH_MS && waited < ANCHOR_WAIT_MS; waited += 2_000) {
+    if (waited % 30_000 === 0) console.log(`[sync] waiting for a new group message (${waited / 1000}s) — send any message in the group from your phone to start, and keep WhatsApp open.`);
+    await sleep(2_000);
+  }
+  if (!timeline.size) return finish("No anchor.");
+  while (Date.now() - lastBatchAt < SETTLE_MS) await sleep(1_000);
+
+  let retries = 0;
   for (let pages = 0; pages < MAX_PAGES; pages++) {
-    if (!oldestKey || oldestTs < cutoff) return finish(oldestTs < cutoff ? "Reached cutoff." : "No anchor.");
-    const anchorKey = oldestKey, anchorTs = oldestTs;
-    const sid = await sock.fetchMessageHistory(PAGE_SIZE, anchorKey, anchorTs).catch((e) => { console.error("fetchMessageHistory failed:", e.message); return null; });
-    if (!sid) return finish("Fetch error.");
-
-    // Wait for the response batch (handler resolves pageSignal), or time out.
-    await new Promise((resolve) => {
-      pageSignal = resolve;
-      setTimeout(() => { if (pageSignal === resolve) { pageSignal = null; resolve(); } }, 15_000);
+    if (done) return;
+    const hole = nextHole();
+    if (!hole) return finish(openHoles.size ? "Finished with holes." : "Covered the whole period.");
+    const { upper, below } = hole;
+    const sizeBefore = timeline.size;
+    const answered = new Promise((resolve) => {
+      pageSignal = () => resolve(true);
+      setTimeout(() => resolve(false), 15_000);
     });
+    const sid = await sock.fetchMessageHistory(PAGE_SIZE, upper.key, upper.ts).catch((e) => { console.error("fetchMessageHistory failed:", e.message); return null; });
+    const ok = sid ? await answered : false;
+    pageSignal = null;
 
-    if (oldestKey === anchorKey && oldestTs === anchorTs) {
-      // No older messages came back. If we're still well above the cutoff, the phone's history
-      // sync is probably just lagging — wait and retry a few times before concluding we hit the floor.
-      if (++stalls <= 5 && oldestTs > cutoff) {
-        console.log(`[sync] no older messages yet — waiting for history to stream in… (at ${frontierBeer === Infinity ? "?" : "#" + frontierBeer})`);
-        await new Promise((r) => setTimeout(r, 5_000)); pages--; continue;
-      }
-      return finish("Reached end of available history.");
+    if (timeline.size > sizeBefore) {
+      retries = 0;
+      console.log(`[sync] page ${pages + 1}: ${timeline.size} messages, filling back from ${new Date(upper.ts).toLocaleString()}`);
+    } else if (ok && below) {
+      retries = 0;
+      checkedHoles.add(upper.key.id); // WhatsApp answered and has nothing in between: a quiet spell
+    } else if (++retries > 4) {
+      retries = 0;
+      checkedHoles.add(upper.key.id);
+      openHoles.set(upper.key.id, `${below ? new Date(below.ts).toLocaleString() : "start"} → ${new Date(upper.ts).toLocaleString()}`);
+    } else {
+      console.log(`[sync] no answer from WhatsApp yet, retrying (${retries}/4) — keep WhatsApp open on your phone…`);
+      await sleep(3_000);
     }
-    stalls = 0;
-    console.log(`[sync] page ${pages + 1}/${MAX_PAGES}: back to beer ${frontierBeer === Infinity ? "?" : "#" + frontierBeer} (${new Date(oldestTs).toLocaleString()})`);
   }
   finish("Hit page cap.");
 }

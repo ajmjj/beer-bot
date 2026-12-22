@@ -38,6 +38,20 @@ export function resolveChain(posts, tolerance = 100) {
   return { chosen, off, reused };
 }
 
+// The group counted `from` twice and later skipped `to` to make up for it: move the second pass
+// onto the skipped numbers, in posting order. Only posts made after the first pass finished
+// count as the second pass. Mutates chosen; returns what moved and what found no free number.
+export function reassignRepeats({ chosen, reused }, from, to, isTaken) {
+  const firstPassEnd = Math.max(...[...chosen.values()].filter((p) => p.n >= from[0] && p.n <= from[1]).map((p) => p.ts), -Infinity);
+  const second = reused.filter((p) => p.n >= from[0] && p.n <= from[1] && p.ts > firstPassEnd).sort((a, b) => a.ts - b.ts);
+  const slots = [];
+  for (let n = to[0]; n <= to[1]; n++) if (!chosen.has(n) && !isTaken(n)) slots.push(n);
+  const moved = second.slice(0, slots.length).map((p, i) => ({ ...p, n: slots[i], postedAs: p.n }));
+  for (const p of moved) chosen.set(p.n, p);
+  const movedSrc = new Set(second.slice(0, slots.length));
+  return { moved, repeats: second.length, slots: slots.length, reused: reused.filter((p) => !movedSrc.has(p)) };
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const assert = (await import("node:assert")).default;
   let t = 0;
@@ -53,6 +67,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   r = resolveChain([...run(1, 438), ...run(339, 438, "again"), ...run(439, 500)]);
   assert.equal(r.reused.length, 100);
   assert(r.reused.every((p) => p.tag === "again"));
+  // Repeats move onto the skipped numbers in posting order; one more repeat than slots stays behind.
+  r = resolveChain([...run(1, 100), { n: 100, ts: t + 0.5, tag: "again" }, ...run(51, 100, "again"), ...run(101, 110), ...run(161, 170)]);
+  let m = reassignRepeats(r, [51, 100], [111, 160], () => false);
+  assert.equal(m.repeats, 51); assert.equal(m.slots, 50); assert.equal(m.moved.length, 50); assert.equal(m.reused.length, 1);
+  assert.equal(r.chosen.get(111).postedAs, 100);
+  assert.equal(r.chosen.get(112).postedAs, 51);
   // Slightly late / out-of-order posts are normal.
   r = resolveChain([{ n: 10, ts: 1 }, { n: 12, ts: 2 }, { n: 11, ts: 3 }, { n: 13, ts: 4 }]);
   assert.equal(r.chosen.size, 4);

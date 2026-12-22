@@ -53,7 +53,8 @@ npm run gaps                                             # what is still missing
 - `[held]` posts do not fit the group's running count (likely typos) and are not
   inserted. `[reused]` posts repeat a number someone else already has. Both are
   listed in `sync-report.txt`; add a real one with `scripts/insert-beer.js`.
-- If it warns that it did not reach the date, WhatsApp did not supply enough
-  history. Export the chat (without media) to `chat_exports/_chat.txt`, then
-  `npm run backfill`.
+- If it asks for a new group message, send one from your phone: paging starts there.
+- Only write if it says `Complete`. On a `WARNING`, re-run the preview. If WhatsApp
+  keeps sending nothing, export the chat (without media) to `chat_exports/_chat.txt`,
+  then `npm run backfill` (no typo check).
 - If the bot itself was logged out, re-pair it (see README, "Remote re-pair").
