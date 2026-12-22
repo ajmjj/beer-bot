@@ -63,14 +63,15 @@ export function correctBlocks({ chosen, off }, isTaken) {
 
 // The group counted `from` twice and later skipped `to` to make up for it: move the second pass
 // onto the skipped numbers, in posting order. Only posts made after the first pass finished
-// count as the second pass. Mutates chosen; returns what moved and what found no free number.
-export function reassignRepeats({ chosen, reused }, from, to, isTaken) {
+// count as the second pass. Slots ignore what is already stored, so a later run assigns every
+// post the same number again instead of shifting them along. Mutates chosen; returns what moved and what found no free number.
+export function reassignRepeats({ chosen, reused }, from, to) {
   const firstPassEnd = Math.max(...[...chosen.values()].filter((p) => p.n >= from[0] && p.n <= from[1]).map((p) => p.ts), -Infinity);
   const seen = new Set(); // same person, same number again = extra photo of one beer
   const second = reused.filter((p) => p.n >= from[0] && p.n <= from[1] && p.ts > firstPassEnd).sort((a, b) => a.ts - b.ts)
     .filter((p) => { const k = `${p.n}|${p.participant ?? p.member}`; return !seen.has(k) && seen.add(k); });
   const slots = [];
-  for (let n = to[0]; n <= to[1]; n++) if (!chosen.has(n) && !isTaken(n)) slots.push(n);
+  for (let n = to[0]; n <= to[1]; n++) if (!chosen.has(n)) slots.push(n);
   const moved = second.slice(0, slots.length).map((p, i) => ({ ...p, n: slots[i], postedAs: p.n }));
   for (const p of moved) chosen.set(p.n, p);
   const movedSrc = new Set(second.slice(0, slots.length));
@@ -98,7 +99,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   assert.equal(c.corrected.length, 34); assert.equal(r.chosen.get(5249).postedAs, 2349); assert.equal(c.off.length, 30);
   // Repeats move onto the skipped numbers in posting order; one more repeat than slots stays behind.
   r = resolveChain([...run(1, 100), { n: 100, ts: t + 0.5, tag: "again", member: "x" }, ...run(51, 100, "again"), ...run(101, 110), ...run(161, 170)]);
-  let m = reassignRepeats(r, [51, 100], [111, 160], () => false);
+  let m = reassignRepeats(r, [51, 100], [111, 160]);
   assert.equal(m.repeats, 51); assert.equal(m.slots, 50); assert.equal(m.moved.length, 50); assert.equal(m.reused.length, 1);
   assert.equal(r.chosen.get(111).postedAs, 100);
   assert.equal(r.chosen.get(112).postedAs, 51);

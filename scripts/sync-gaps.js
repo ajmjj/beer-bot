@@ -184,7 +184,7 @@ async function reconcile() {
   const { corrected, off } = correctBlocks(chain, (n) => known.has(n));
   printRuns("corrected", corrected.filter((p) => !SINCE || p.ts.getTime() >= SINCE), (p) => p.postedAs);
   if (REASSIGN) {
-    const m = reassignRepeats(chain, REASSIGN.slice(0, 2), REASSIGN.slice(2), (n) => known.has(n));
+    const m = reassignRepeats(chain, REASSIGN.slice(0, 2), REASSIGN.slice(2));
     reused = m.reused;
     console.log(`[reassign] ${m.repeats} repeated beers, ${m.slots} free skipped numbers → ${m.moved.length} moved`);
     for (const p of m.moved) report.push(`reassign #${p.postedAs} → #${p.n} by ${p.member} @ ${p.ts.toLocaleString()}`);
