@@ -5,18 +5,22 @@
 // the live bot. First run prints a QR — scan it in WhatsApp → Linked Devices once.
 // A beer counts only as a NUMBER captioned on a photo/video — plain-text numbers (replies,
 // typos, chatter) are ignored. Collects every such message first, then per number keeps the
-// EARLIEST poster as ground truth: inserts missing beers, and (with --fix) corrects a wrong
+// EARLIEST poster that fits the running count as ground truth: inserts missing beers, and (with --fix) corrects a wrong
 // recorded sender / fills a missing push_name. Same history window as inserts.
 // After a long outage pass --since with a date just before it began: the default only chases
-// gaps from the last 5 days. Numbers past the recorded max with no neighbour are held as typos.
-// Usage: node scripts/sync-gaps.js [--since=YYYY-MM-DD] [--dry-run] [--fix]
+// gaps from the last 5 days. Numbers that don't fit the group's running count are held as typos.
+// Every crawl is saved; --cached reuses it without contacting WhatsApp, so you can write exactly
+// what a --dry-run showed. The full list goes to sync-report.txt, only a summary to the console.
+// Usage: node scripts/sync-gaps.js [--since=YYYY-MM-DD] [--dry-run] [--cached] [--fix]
 import "dotenv/config";
 import makeWASocket, { useMultiFileAuthState, fetchLatestBaileysVersion, proto, DisconnectReason } from "@whiskeysockets/baileys";
 import qrcode from "qrcode-terminal";
 import pino from "pino";
 import { parseBeer, maskPhone } from "../src/parser.js";
 import { insertBeers, correctBeerMember } from "../src/store.js";
+import { readFileSync, writeFileSync } from "node:fs";
 import { isIsolatedJump } from "../src/guard.js";
+import { resolveChain } from "../src/chain.js";
 import { acquireSessionLock } from "../src/session-lock.js";
 import { createClient } from "@supabase/supabase-js";
 
@@ -24,6 +28,7 @@ const GROUP_JID = process.env.GROUP_JID;
 if (!GROUP_JID) { console.error("GROUP_JID not set"); process.exit(1); }
 const FIX = process.argv.includes("--fix"); // also overwrite wrong senders, not just insert missing
 const DRY = process.argv.includes("--dry-run"); // report only, write nothing
+const CACHED = process.argv.includes("--cached"); // reuse the last crawl, no WhatsApp connection
 const sinceArg = process.argv.find((a) => a.startsWith("--since"));
 const SINCE = sinceArg ? new Date(sinceArg.split("=")[1] ?? "").getTime() : null;
 if (Number.isNaN(SINCE) || SINCE > Date.now()) { console.error("--since needs a past date, e.g. --since=2026-11-30"); process.exit(1); }
@@ -67,6 +72,8 @@ const maxTs = existing.reduce((m, r) => Math.max(m, new Date(r.ts).getTime()), 0
 const LOOKBACK = 5 * 24 * 60 * 60_000; // only chase gaps from the last 5 days
 const SYNC_AUTH_DIR = ".baileys_auth.sync";   // own linked device → runs alongside the bot
 const SYNC_LOCK = ".baileys_auth.sync.lock";  // locks only against another sync run, not the bot
+const CACHE_FILE = `${SYNC_AUTH_DIR}/crawl.json`; // git-ignored with the session
+const REPORT_FILE = "sync-report.txt";
 const PAGE_SIZE = 50;                          // WhatsApp caps fetchMessageHistory ~50
 const MAX_PAGES = SINCE ? 5000 : 500;                         // ponytail: backstop only (~25k msgs/run); cutoff + end-of-history are the real stops, export+backfill handles gaps older than LOOKBACK
 const RUN_TIMEOUT_MS = (SINCE ? 60 : 10) * 60_000; // hard backstop; a long outage takes many pages
@@ -116,32 +123,49 @@ function ingest(msg) {
   crawlByNum.set(beerNum, list);
 }
 
-// After the crawl: per number, the EARLIEST poster is ground truth. Insert missing beers;
-// with --fix, correct a wrong recorded sender and fill a missing push_name.
+// Group posts whose numbers run on from each other, for a short console summary.
+function printRuns(label, posts) {
+  const runs = [];
+  for (const p of [...posts].sort((a, b) => a.ts - b.ts)) {
+    const last = runs.at(-1)?.at(-1);
+    if (last && Math.abs(p.n - last.n) <= MAX_SKIP) runs.at(-1).push(p); else runs.push([p]);
+  }
+  for (const run of runs) {
+    const ns = run.map((p) => p.n), lo = Math.min(...ns), hi = Math.max(...ns);
+    console.log(`[${label}] ${run.length} post${run.length === 1 ? "" : "s"} #${lo}${hi > lo ? `–#${hi}` : ""}, ${run[0].ts.toLocaleString()} → ${run.at(-1).ts.toLocaleString()}`);
+  }
+}
+
+// After the crawl: per number, the earliest poster that fits the running count is ground truth.
+// Insert missing beers; with --fix, correct a wrong recorded sender and fill a missing push_name.
 async function reconcile() {
   const maxKnown = existing.at(-1)?.beer_number ?? 0;
-  const allNums = new Set([...known, ...crawlByNum.keys()]);
-  for (const beerNum of [...crawlByNum.keys()].sort((a, b) => a - b)) {
-    const list = crawlByNum.get(beerNum).sort((a, b) => a.ts - b.ts);
-    const first = list[0]; // earliest media submission wins over later duplicates
-    const senders = new Set(list.filter((e) => e.participant).map((e) => e.participant));
-    if (senders.size > 1) console.log(`[dup] #${beerNum} posted by ${senders.size} people — keeping earliest ${first.member}(${maskPhone(first.participant)})`);
+  const posts = [...crawlByNum].flatMap(([n, list]) => list.map((e) => ({ ...e, n })));
+  const { chosen, off, reused } = resolveChain(posts);
+  const inWindow = (p) => !SINCE || p.ts.getTime() >= SINCE; // --since also limits what gets inserted
+  const allNums = new Set([...known, ...chosen.keys()]);
+  const report = [];
+  const heldPosts = off.filter((p) => inWindow(p) && !(byNum.get(p.n)?.participant === p.participant && known.has(p.n)));
+  let firstNew = null, lastNew = null;
 
+  for (const beerNum of [...chosen.keys()].sort((a, b) => a - b)) {
+    const first = chosen.get(beerNum);
     if (!known.has(beerNum)) {
-      if (isIsolatedJump(beerNum, maxKnown, allNums, MAX_SKIP)) {
-        held++;
-        console.log(`[held] #${beerNum} by ${first.member} @ ${first.ts.toLocaleString()} — no neighbouring beers, likely a typo; not inserted`);
-        continue;
-      }
+      if (!inWindow(first)) continue;
+      if (isIsolatedJump(beerNum, maxKnown, allNums, MAX_SKIP)) { heldPosts.push(first); continue; }
+      const line = `#${beerNum} by ${first.member} @ ${first.ts.toLocaleString()}`;
       if (DRY) {
         inserted++;
-        console.log(`[dry-run] would insert #${beerNum} by ${first.member} @ ${first.ts.toLocaleString()}`);
-        continue;
+        report.push(`would insert ${line}`);
+      } else {
+        try {
+          const n = await insertBeers([{ beer_number: beerNum, member: first.member, push_name: first.pushName, participant: first.participant, ts: first.ts, raw_caption: first.raw_caption, source: "sync", wa_message_id: first.wa_message_id }]);
+          if (!n) continue;
+          inserted++;
+          report.push(`inserted ${line}`);
+        } catch (e) { console.error(`[sync] failed #${beerNum}:`, e.message); continue; }
       }
-      try {
-        const n = await insertBeers([{ beer_number: beerNum, member: first.member, push_name: first.pushName, participant: first.participant, ts: first.ts, raw_caption: first.raw_caption, source: "sync", wa_message_id: first.wa_message_id }]);
-        if (n) { inserted++; console.log(`[sync] inserted #${beerNum} by ${first.member} @ ${first.ts.toLocaleString()}`); }
-      } catch (e) { console.error(`[sync] failed #${beerNum}:`, e.message); }
+      firstNew ??= first; lastNew = first;
       continue;
     }
 
@@ -154,11 +178,37 @@ async function reconcile() {
     mismatches++;
     if (FIX && !DRY) { await correctBeerMember(beerNum, { participant: first.participant ?? db.participant, pushName: first.pushName, member: first.member }); fixes++; }
   }
+
+  held = heldPosts.length;
+  const reusedPosts = reused.filter((p) => inWindow(p) && p.participant !== chosen.get(p.n).participant);
+  for (const p of heldPosts) report.push(`held #${p.n} by ${p.member} @ ${p.ts.toLocaleString()} — does not fit the running count`);
+  for (const p of reusedPosts) report.push(`reused #${p.n} by ${p.member} @ ${p.ts.toLocaleString()} — number already taken by ${chosen.get(p.n).member}`);
+  writeFileSync(REPORT_FILE, report.join("\n") + "\n");
+  if (firstNew) console.log(`[new] #${firstNew.n} (${firstNew.ts.toLocaleString()}) → #${lastNew.n} (${lastNew.ts.toLocaleString()})`);
+  const newest = posts.reduce((m, p) => Math.max(m, p.ts.getTime()), 0);
+  if (newest) console.log(`[newest] latest numbered photo received: ${new Date(newest).toLocaleString()}`);
+  printRuns("held", heldPosts);
+  printRuns("reused", reusedPosts);
 }
 
 function ingestBatch(messages) {
   for (const msg of messages) ingest(msg);
   if (pageSignal) { const r = pageSignal; pageSignal = null; r(); }
+}
+
+if (CACHED) {
+  let saved;
+  try { saved = JSON.parse(readFileSync(CACHE_FILE, "utf8")); }
+  catch { console.error(`No saved crawl in ${CACHE_FILE} — run once without --cached first.`); process.exit(1); }
+  for (const p of saved.posts) {
+    const list = crawlByNum.get(p.n) ?? [];
+    list.push({ ...p, ts: new Date(p.ts) });
+    crawlByNum.set(p.n, list);
+    if (p.n < frontierBeer) frontierBeer = p.n;
+  }
+  oldestTs = saved.oldestTs;
+  sawGroupMsg = true;
+  await finish(`Using crawl saved ${new Date(saved.savedAt).toLocaleString()}.`);
 }
 
 acquireSessionLock(SYNC_LOCK); // exit only if another sync run holds the sync session (the bot uses a different lock)
@@ -199,10 +249,14 @@ function connect() {
 async function finish(reason) {
   if (done) return;
   done = true;
+  if (!CACHED && crawlByNum.size) {
+    writeFileSync(CACHE_FILE, JSON.stringify({ savedAt: Date.now(), oldestTs, posts: [...crawlByNum].flatMap(([n, list]) => list.map((e) => ({ ...e, n }))) }));
+  }
   console.log(`\n${reason} Reconciling ${crawlByNum.size} collected beers…`);
   await reconcile();
   const senders = FIX && !DRY ? `Fixed ${fixes} senders.` : `${mismatches} sender mismatch${mismatches === 1 ? "" : "es"}${mismatches ? " (re-run with --fix to apply)" : ""}.`;
   console.log(`${reason} ${DRY ? "Would insert" : "Inserted"} ${inserted}, held ${held}. ${senders} Covered down to ${oldestTs === Infinity ? "nothing" : new Date(oldestTs).toLocaleString()}${frontierBeer === Infinity ? "" : ` (beer #${frontierBeer})`}.`);
+  console.log(`Full list: ${REPORT_FILE}`);
   if (oldestTs > cutoff) {
     console.log(`WARNING: did not reach ${new Date(cutoff).toLocaleString()} — older beers may still be missing. Re-run with --since, or use a chat export.`);
   }

@@ -42,14 +42,17 @@ writing and passes its typo check first.
 ```bash
 sudo systemctl stop beer-bot
 node scripts/sync-gaps.js --since=2026-11-30 --dry-run   # a date just before the outage
-node scripts/sync-gaps.js --since=2026-11-30             # same, but writes
+node scripts/sync-gaps.js --since=2026-11-30 --cached    # writes exactly what the preview showed
+node scripts/fill-push-names.js --apply                  # history has no display names; fill known ones
 sudo systemctl start beer-bot
 npm run gaps                                             # what is still missing
 ```
 
 - The first run prints a QR code: this links a second device, separate from the bot's.
 - Without `--since`, only gaps from the last 5 days are chased.
-- `[held]` lines are likely typos. Add a real one with `scripts/insert-beer.js`.
+- `[held]` posts do not fit the group's running count (likely typos) and are not
+  inserted. `[reused]` posts repeat a number someone else already has. Both are
+  listed in `sync-report.txt`; add a real one with `scripts/insert-beer.js`.
 - If it warns that it did not reach the date, WhatsApp did not supply enough
   history. Export the chat (without media) to `chat_exports/_chat.txt`, then
   `npm run backfill`.
