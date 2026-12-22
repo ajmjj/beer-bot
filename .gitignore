@@ -26,3 +26,4 @@ pre-key-*.json
 sender-key-*.json
 session-*.json
 sync-report.txt
+.sync-crawl.json

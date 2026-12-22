@@ -53,8 +53,13 @@ npm run gaps                                             # what is still missing
 - `[held]` posts do not fit the group's running count (likely typos) and are not
   inserted. `[reused]` posts repeat a number someone else already has. Both are
   listed in `sync-report.txt`; add a real one with `scripts/insert-beer.js`.
-- If it asks for a new group message, send one from your phone: paging starts there.
-- Only write if it says `Complete`. On a `WARNING`, re-run the preview. If WhatsApp
-  keeps sending nothing, export the chat (without media) to `chat_exports/_chat.txt`,
-  then `npm run backfill` (no typo check).
+- If it asks for a new group message, send one from your phone.
+- WhatsApp sends history only when a device is first linked. If the outage is not
+  covered, log the sync device out on your phone, move `.baileys_auth.sync` aside
+  and run the preview again to re-link. Crawls accumulate in `.sync-crawl.json`.
+- Add `--export=chat_exports/_chat.txt` to also use a chat export. It fills what
+  WhatsApp did not send; senders that cannot be identified are listed, not guessed.
+- If the group counted some numbers twice and later skipped as many, add
+  `--reassign=35338-35438:35447-35546` (repeated range : skipped range).
+- Only write once it says `Complete`, using the same options plus `--cached`.
 - If the bot itself was logged out, re-pair it (see README, "Remote re-pair").

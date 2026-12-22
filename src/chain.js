@@ -31,11 +31,34 @@ export function resolveChain(posts, tolerance = 100) {
   sorted.forEach((p, i) => {
     if (onChain.has(i)) before = p.n;
     const distance = onChain.has(i) ? 0 : Math.max(before - p.n, p.n - next[i], 0);
-    if (distance > tolerance) off.push(p);
+    if (distance > tolerance) off.push({ ...p, before, next: next[i] });
     else if (chosen.has(p.n)) reused.push(p);
     else chosen.set(p.n, p);
   });
   return { chosen, off, reused };
+}
+
+// A block typed with wrong digits (32349–32382 for 35249–35282) leaves a gap of exactly that size
+// at that moment. When the size matches and the numbers differ by whole hundreds, put the block
+// into its gap. Mutates chosen; returns what was corrected and what is still off.
+export function correctBlocks({ chosen, off }, isTaken) {
+  const groups = new Map();
+  for (const p of off) { const k = `${p.before}|${p.next}`; (groups.get(k) ?? groups.set(k, []).get(k)).push(p); }
+  const corrected = [], still = [];
+  for (const g of groups.values()) {
+    const { before, next } = g[0];
+    const lo = Math.min(...g.map((p) => p.n)), hi = Math.max(...g.map((p) => p.n));
+    const shift = before + 1 - lo;
+    if (!Number.isFinite(shift) || hi - lo !== next - before - 2 || shift % 100 !== 0) { still.push(...g); continue; }
+    for (const p of g.sort((a, b) => a.ts - b.ts)) {
+      const n = p.n + shift;
+      if (chosen.has(n) || isTaken(n)) continue; // second photo of the same beer, or already recorded
+      const fixed = { ...p, n, postedAs: p.n };
+      chosen.set(n, fixed);
+      corrected.push(fixed);
+    }
+  }
+  return { corrected, off: still };
 }
 
 // The group counted `from` twice and later skipped `to` to make up for it: move the second pass
@@ -43,7 +66,9 @@ export function resolveChain(posts, tolerance = 100) {
 // count as the second pass. Mutates chosen; returns what moved and what found no free number.
 export function reassignRepeats({ chosen, reused }, from, to, isTaken) {
   const firstPassEnd = Math.max(...[...chosen.values()].filter((p) => p.n >= from[0] && p.n <= from[1]).map((p) => p.ts), -Infinity);
-  const second = reused.filter((p) => p.n >= from[0] && p.n <= from[1] && p.ts > firstPassEnd).sort((a, b) => a.ts - b.ts);
+  const seen = new Set(); // same person, same number again = extra photo of one beer
+  const second = reused.filter((p) => p.n >= from[0] && p.n <= from[1] && p.ts > firstPassEnd).sort((a, b) => a.ts - b.ts)
+    .filter((p) => { const k = `${p.n}|${p.participant ?? p.member}`; return !seen.has(k) && seen.add(k); });
   const slots = [];
   for (let n = to[0]; n <= to[1]; n++) if (!chosen.has(n) && !isTaken(n)) slots.push(n);
   const moved = second.slice(0, slots.length).map((p, i) => ({ ...p, n: slots[i], postedAs: p.n }));
@@ -67,8 +92,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   r = resolveChain([...run(1, 438), ...run(339, 438, "again"), ...run(439, 500)]);
   assert.equal(r.reused.length, 100);
   assert(r.reused.every((p) => p.tag === "again"));
+  // Wrong-digit block with a matching gap is corrected; one without a gap stays held.
+  r = resolveChain([...run(5000, 5248), ...run(2349, 2382, "typo"), ...run(5283, 5365), ...run(6366, 6395, "typo"), ...run(5366, 5500)]);
+  const c = correctBlocks(r, () => false);
+  assert.equal(c.corrected.length, 34); assert.equal(r.chosen.get(5249).postedAs, 2349); assert.equal(c.off.length, 30);
   // Repeats move onto the skipped numbers in posting order; one more repeat than slots stays behind.
-  r = resolveChain([...run(1, 100), { n: 100, ts: t + 0.5, tag: "again" }, ...run(51, 100, "again"), ...run(101, 110), ...run(161, 170)]);
+  r = resolveChain([...run(1, 100), { n: 100, ts: t + 0.5, tag: "again", member: "x" }, ...run(51, 100, "again"), ...run(101, 110), ...run(161, 170)]);
   let m = reassignRepeats(r, [51, 100], [111, 160], () => false);
   assert.equal(m.repeats, 51); assert.equal(m.slots, 50); assert.equal(m.moved.length, 50); assert.equal(m.reused.length, 1);
   assert.equal(r.chosen.get(111).postedAs, 100);
