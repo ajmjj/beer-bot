@@ -12,7 +12,7 @@
 // Every crawl is saved; --cached reuses it without contacting WhatsApp, so you can write exactly
 // what a --dry-run showed. The full list goes to sync-report.txt, only a summary to the console.
 // Usage: node scripts/sync-gaps.js [--since=YYYY-MM-DD] [--dry-run] [--cached] [--fix]
-//        [--export=_chat.txt]     also use a chat export, to cover what WhatsApp does not resend
+//        [--export=_chat.txt]     also use a chat export (repeatable, e.g. one from another member)
 //        [--reassign=FROM-TO:FROM-TO]  numbers the group counted twice : numbers it then skipped
 import "dotenv/config";
 import makeWASocket, { useMultiFileAuthState, fetchLatestBaileysVersion, proto, DisconnectReason } from "@whiskeysockets/baileys";
@@ -35,8 +35,8 @@ const CACHED = process.argv.includes("--cached"); // reuse the last crawl, no Wh
 const sinceArg = process.argv.find((a) => a.startsWith("--since"));
 const SINCE = sinceArg ? new Date(sinceArg.split("=")[1] ?? "").getTime() : null;
 if (Number.isNaN(SINCE) || SINCE > Date.now()) { console.error("--since needs a past date, e.g. --since=2026-11-30"); process.exit(1); }
-const EXPORT_FILE = process.argv.find((a) => a.startsWith("--export="))?.slice(9);
-const exported = EXPORT_FILE ? parseExportPosts(readFileSync(EXPORT_FILE, "utf8")) : [];
+const EXPORTS = process.argv.filter((a) => a.startsWith("--export=")).map((a) => a.slice(9)) // repeatable
+  .map((file) => ({ file, posts: parseExportPosts(readFileSync(file, "utf8")) }));
 const reassignArg = process.argv.find((a) => a.startsWith("--reassign"));
 const REASSIGN = reassignArg?.match(/^--reassign=(\d+)-(\d+):(\d+)-(\d+)$/)?.slice(1).map(Number);
 if (reassignArg && !(REASSIGN && REASSIGN[0] <= REASSIGN[1] && REASSIGN[2] <= REASSIGN[3])) { console.error("--reassign needs e.g. --reassign=338-438:447-546"); process.exit(1); }
@@ -89,7 +89,8 @@ const RUN_TIMEOUT_MS = (SINCE ? 60 : 10) * 60_000; // hard backstop; a long outa
 const ANCHOR_WAIT_MS = SINCE ? 5 * 60_000 : 60_000; // how long to wait for the first group message
 const HOLE_MS = 3 * 60 * 60_000;     // a silence this long might be history we were not sent → ask for it
 const FRESH_MS = 30 * 60_000;        // need a message this recent to know the newest end is covered
-const SETTLE_MS = 30_000;            // history arrives in chunks; wait for a pause before looking for holes
+const SETTLE_MS = 90_000;            // history arrives in chunks; wait for a pause before looking for holes
+const HISTORY_WAIT_MS = 10 * 60_000; // a new link can take minutes before the first chunk arrives
 const recentFloor = Date.now() - LOOKBACK;
 let cutoff = maxTs - 5 * 60_000; // default: just the live tip
 for (let i = 1; i < existing.length; i++) {
@@ -163,10 +164,18 @@ async function reconcile() {
   const inWindow = (p) => !SINCE || p.ts.getTime() >= SINCE; // --since also limits what gets inserted
   const maxKnown = existing.at(-1)?.beer_number ?? 0;
   const posts = [...crawlByNum].flatMap(([n, list]) => list.map((e) => ({ ...e, n })));
-  if (exported.length) {
-    const extra = exportOnlyPosts(exported, posts, existing.map((b) => ({ n: b.beer_number, ts: new Date(b.ts), participant: b.participant })));
-    console.log(`[export] ${exported.length} numbered photos, ${posts.length} crawled; ${extra.filter(inWindow).length} since the start date were only in the export`);
-    posts.push(...extra);
+  // Each export is matched on its own: the same person can have a different name on each phone.
+  for (const { file, posts: exported } of EXPORTS) {
+    const stored = existing.map((b) => ({ n: b.beer_number, ts: new Date(b.ts), participant: b.participant }));
+    const extra = exportOnlyPosts(exported, posts.filter((p) => !p.unresolved), stored);
+    const added = new Map(extra.map((p) => [`${p.n}|${Math.round(p.ts / 1000)}`, p]));
+    for (let i = posts.length - 1; i >= 0; i--) { // an earlier export's unknown sender may be known here
+      if (!posts[i].unresolved) continue;
+      const k = `${posts[i].n}|${Math.round(posts[i].ts / 1000)}`;
+      if (added.get(k)?.participant) posts.splice(i, 1); else added.delete(k);
+    }
+    posts.push(...added.values());
+    console.log(`[export] ${file}: ${exported.length} numbered photos, ${[...added.values()].filter(inWindow).length} new since the start date`);
   }
   const report = [];
   const chain = resolveChain(posts);
@@ -214,7 +223,7 @@ async function reconcile() {
     const pushMissing = first.pushName && !db.push_name; // store the display name we now have
     if (!senderWrong && !pushMissing) continue;
     const what = senderWrong ? `${db.member}(${maskPhone(db.participant)}) → ${first.member}(${maskPhone(first.participant)})` : `fill push_name → ${first.pushName}`;
-    console.log(`[fix] #${beerNum} ${what}${FIX && !DRY ? "" : "  (dry-run)"}`);
+    report.push(`fix #${beerNum} ${what}${FIX && !DRY ? "" : "  (dry-run)"}`);
     mismatches++;
     if (FIX && !DRY) { await correctBeerMember(beerNum, { participant: first.participant ?? db.participant, pushName: first.pushName, member: first.member }); fixes++; }
   }
@@ -358,7 +367,18 @@ async function pageBack() {
     await sleep(2_000);
   }
   if (!timeline.size) return finish("No anchor.");
-  while (Date.now() - lastBatchAt < SETTLE_MS) await sleep(1_000);
+  // Let WhatsApp push its history first. Undelivered chunks also arrive on a later connection.
+  const start = Date.now();
+  const inPeriod = () => [...timeline.values()].some((m) => m.ts > cutoff && m.ts < start - 60 * 60_000);
+  for (let n = 0; Date.now() - start < HISTORY_WAIT_MS; n++) {
+    if (inPeriod() && Date.now() - lastBatchAt > SETTLE_MS) break;
+    if (n % 30 === 0) {
+      const oldest = Math.min(...[...timeline.values()].map((m) => m.ts));
+      console.log(`[sync] receiving history (${Math.round((Date.now() - start) / 1000)}s): ${timeline.size} messages${timeline.size ? `, back to ${new Date(oldest).toLocaleString()}` : ""} — keep WhatsApp open on your phone`);
+    }
+    await sleep(1_000);
+    if (done) return;
+  }
 
   let retries = 0;
   for (let pages = 0; pages < MAX_PAGES; pages++) {

@@ -59,6 +59,7 @@ npm run gaps                                             # what is still missing
   and run the preview again to re-link. Crawls accumulate in `.sync-crawl.json`.
 - Add `--export=chat_exports/_chat.txt` to also use a chat export. It fills what
   WhatsApp did not send; senders that cannot be identified are listed, not guessed.
+  Repeat the option to add another group member's export.
 - If the group counted some numbers twice and later skipped as many, add
   `--reassign=35338-35438:35447-35546` (repeated range : skipped range).
 - Only write once it says `Complete`, using the same options plus `--cached`.
