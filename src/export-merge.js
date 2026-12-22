@@ -11,7 +11,7 @@ export function parseExportPosts(text) {
   for (const line of text.split(/\r?\n/)) {
     const row = parseExportLine(line);
     const n = row && MEDIA.test(row.body) ? parseBeer(row.body) : null; // a beer is a number on a photo/video
-    if (n !== null) posts.push({ n, ts: row.ts, name: row.member, raw_caption: row.body });
+    if (n !== null) posts.push({ n, ts: row.ts, name: row.member, raw_caption: row.body, isPushName: /\]\s[\u200e\u200f\u202a-\u202e]*~/.test(line) });
   }
   return posts;
 }
@@ -53,6 +53,30 @@ export function exportOnlyPosts(exported, crawled, stored) {
     });
 }
 
+// participant -> { name, isPushName } for ids whose posts appear in an export at the same number and
+// second. isPushName: the person's own WhatsApp name ("~ Name"); otherwise it is the exporter's
+// address-book name, which should not be published without a look.
+export function namesFromExport(exported, beers) {
+  const index = new Map();
+  for (const b of beers) if (b.participant) (index.get(b.n) ?? index.set(b.n, []).get(b.n)).push(b);
+  const votes = new Map();
+  for (const e of exported) {
+    if (!/\p{L}/u.test(e.name)) continue; // a bare phone number is not a name
+    const ids = new Set((index.get(e.n) ?? []).filter((b) => Math.abs(b.ts - e.ts) <= 1500).map((b) => b.participant));
+    if (ids.size !== 1) continue;
+    const [id] = ids;
+    const v = votes.get(id) ?? votes.set(id, new Map()).get(id);
+    const k = `${e.isPushName ? 1 : 0}|${e.name}`;
+    v.set(k, (v.get(k) ?? 0) + 1);
+  }
+  const out = new Map();
+  for (const [id, v] of votes) {
+    const [k] = [...v].sort((a, b) => b[0][0] - a[0][0] || b[1] - a[1])[0]; // own name first, then most used
+    out.set(id, { name: k.slice(2), isPushName: k[0] === "1" });
+  }
+  return out;
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const assert = (await import("node:assert")).default;
   const at = (s) => new Date(1e12 + s * 1000);
@@ -63,5 +87,11 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const posts = parseExportPosts("[22/12/2026, 20:51:01] ~ Felix: 36036 \u200e<attached: x.jpg>\n[22/12/2026, 20:51:02] Bo: 12\n");
   assert.equal(posts.length, 1);
   assert.equal(posts[0].name, "Felix");
+  assert.equal(posts[0].isPushName, true);
+  const names = namesFromExport([
+    { n: 1, ts: at(1), name: "Mum", isPushName: false }, { n: 2, ts: at(2), name: "Eva", isPushName: true },
+    { n: 3, ts: at(3), name: "+49 151 23456789", isPushName: false }, { n: 4, ts: at(4), name: "Boss", isPushName: false },
+  ], [["e", 1], ["e", 2], ["p", 3], ["b", 4]].map(([participant, n]) => ({ participant, n, ts: at(n) })));
+  assert.deepEqual([...names], [["e", { name: "Eva", isPushName: true }], ["b", { name: "Boss", isPushName: false }]]);
   console.log("export-merge self-check passed");
 }

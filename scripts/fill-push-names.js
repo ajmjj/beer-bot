@@ -6,12 +6,18 @@
 // missing-push-names.md for manual follow-up.
 //
 // Read-only by default; pass --apply to write. Idempotent.
-// Usage: node scripts/fill-push-names.js [--apply]
+// --export=_chat.txt (repeatable) also takes names from a chat export: people's own WhatsApp names
+// are used, names from the exporter's address book are only listed unless --contacts is given.
+// Usage: node scripts/fill-push-names.js [--export=_chat.txt]... [--contacts] [--apply]
 import "dotenv/config";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { createClient } from "@supabase/supabase-js";
+import { parseBeer } from "../src/parser.js";
+import { parseExportPosts, namesFromExport } from "../src/export-merge.js";
 
 const APPLY = process.argv.includes("--apply");
+const CONTACTS = process.argv.includes("--contacts");
+const EXPORTS = process.argv.filter((a) => a.startsWith("--export=")).map((a) => a.slice(9));
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SECRET_KEY, { auth: { persistSession: false } });
 
 // Mirror of the DB's mask_phone(): used to tell whether `member` is just the
@@ -26,7 +32,7 @@ function maskPhone(m) {
 
 const rows = [];
 for (let from = 0; ; from += 1000) {
-  const { data, error } = await supabase.from("beers").select("beer_number, member, push_name, participant, ts").order("beer_number", { ascending: true }).range(from, from + 999);
+  const { data, error } = await supabase.from("beers").select("beer_number, member, push_name, participant, ts, raw_caption").order("beer_number", { ascending: true }).range(from, from + 999);
   if (error) { console.error(error.message); process.exit(1); }
   rows.push(...data);
   if (data.length < 1000) break;
@@ -49,11 +55,32 @@ for (const m of members) {
   if (name) memberNameFor[m.participant] = name;
 }
 
+// Third source, only for people with no name anywhere else.
+const exportNameFor = {};
+if (EXPORTS.length) {
+  // Corrected beers are stored under another number than the one posted, so match on the caption.
+  const beers = rows.map((r) => ({ participant: r.participant, n: parseBeer(r.raw_caption) ?? r.beer_number, ts: new Date(r.ts) }));
+  const found = new Map();
+  for (const file of EXPORTS) {
+    for (const [id, v] of namesFromExport(parseExportPosts(readFileSync(file, "utf8")), beers)) {
+      if (!found.has(id) || (v.isPushName && !found.get(id).isPushName)) found.set(id, v);
+    }
+  }
+  const count = {};
+  for (const r of rows) if (r.push_name == null && r.participant && !pushFor[r.participant] && !memberNameFor[r.participant]) count[r.participant] = (count[r.participant] ?? 0) + 1;
+  for (const [id, beersOf] of Object.entries(count).sort((a, b) => b[1] - a[1])) {
+    const v = found.get(id);
+    const use = v && (v.isPushName || CONTACTS);
+    if (use) exportNameFor[id] = v.name;
+    console.log(`[export] ${maskPhone(id)} (${beersOf} beers): ${!v ? "no name found" : `${v.name}${v.isPushName ? "" : use ? " (from your contacts)" : " (from your contacts — skipped, add --contacts to use)"}`}`);
+  }
+}
+
 const nullPush = rows.filter((r) => r.push_name == null);
 const fixable = [];
 const missing = [];
 for (const r of nullPush) {
-  const name = r.participant ? (pushFor[r.participant] || memberNameFor[r.participant]) : undefined;
+  const name = r.participant ? (pushFor[r.participant] || memberNameFor[r.participant] || exportNameFor[r.participant]) : undefined;
   if (name) fixable.push({ ...r, name });
   else missing.push(r);
 }
@@ -65,6 +92,7 @@ for (const r of fixable) {
   const placeholder = r.member == null || r.member === r.participant || r.member === maskPhone(r.participant);
   const patch = { push_name: r.name };
   if (placeholder) patch.member = r.name; // only overwrite the anonymised number, never a real/registered name
+  if (!APPLY && EXPORTS.length) continue; // the per-person list above is the preview
   if (!APPLY) { console.log(`  would set #${r.beer_number} push_name=${JSON.stringify(r.name)}${placeholder ? ` member=${JSON.stringify(r.name)}` : ` (keep member ${JSON.stringify(r.member)})`}`); continue; }
   const { error } = await supabase.from("beers").update(patch).eq("beer_number", r.beer_number);
   if (error) { console.error(`  #${r.beer_number} failed: ${error.message}`); continue; }
