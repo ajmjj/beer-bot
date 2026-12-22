@@ -70,6 +70,7 @@ const SYNC_LOCK = ".baileys_auth.sync.lock";  // locks only against another sync
 const PAGE_SIZE = 50;                          // WhatsApp caps fetchMessageHistory ~50
 const MAX_PAGES = SINCE ? 5000 : 500;                         // ponytail: backstop only (~25k msgs/run); cutoff + end-of-history are the real stops, export+backfill handles gaps older than LOOKBACK
 const RUN_TIMEOUT_MS = (SINCE ? 60 : 10) * 60_000; // hard backstop; a long outage takes many pages
+const ANCHOR_WAIT_MS = SINCE ? 5 * 60_000 : 60_000; // how long to wait for the first group message
 const recentFloor = Date.now() - LOOKBACK;
 let cutoff = maxTs - 5 * 60_000; // default: just the live tip
 for (let i = 1; i < existing.length; i++) {
@@ -214,8 +215,9 @@ async function finish(reason) {
 
 async function pageBack() {
   // Fresh device: full history streams in via messaging-history.set and can lag the 8s seed wait.
-  // Wait up to 60s for the first group message to anchor the crawl before declaring "No anchor".
-  for (let waited = 0; !oldestKey && waited < 60_000; waited += 2_000) {
+  // Wait up to 60s (5 min with --since: slow links lag more) for the first group message to anchor the crawl before declaring "No anchor".
+  for (let waited = 0; !oldestKey && waited < ANCHOR_WAIT_MS; waited += 2_000) {
+    if (waited && waited % 30_000 === 0) console.log(`[sync] no group messages yet (${waited / 1000}s) — keep WhatsApp open on your phone. Any new message in the group will also start the crawl.`);
     await new Promise((r) => setTimeout(r, 2_000));
   }
   let stalls = 0;
